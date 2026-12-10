@@ -1,121 +1,117 @@
 # kz-fires
 
-Satellite fire hotspots for Kazakhstan: filter out permanent heat sources, group detections into fire events, and send a Telegram alert to people within a chosen radius, with distance, wind and data age.
+Telegram alerts about fires near you in Kazakhstan, built on NASA satellite hotspots, with gas flares and factories filtered out.
 
-The point of the project is the measurement, not the bot. Every number below comes with `n`, `k` and a 95 % interval, parameters were chosen on one season and tested once on two later seasons.
+> Personal project, not an emergency service. If you are in danger, call 112.
 
-> Unofficial. Not an emergency service. In danger, call 112.
+## Why
 
-## Problem
+NASA FIRMS publishes hotspots from the VIIRS instruments a few times a day for the whole planet. After the June 2023 forest fire in Abai region I wanted something simple: a bot that writes to you when the satellite sees fire within 15 km of your village.
 
-NASA FIRMS publishes VIIRS hotspots several times a day. In Kazakhstan a large share of them are not fires: gas flares, refineries, steel and ferroalloy plants, cement works, burning coal seams. In a quiet year they are about a third of all detections. A naive "hotspot near you" alert is mostly noise.
+It turned out the hard part is not the bot. A large share of hotspots in Kazakhstan are not fires. There are oil and gas flares all over Atyrau and Mangystau, the steel works in Karaganda, the ferroalloy plant in Aksu, cement works, burning coal in open-pit mines. They light up the same pixels night after night, and in a quiet year like 2024 they are about a third of all detections. Forward every hotspot and you mostly end up reporting the local refinery.
 
-## Pipeline
+So most of the work went into two things: a mask that removes permanent heat sources, and a way to check whether it actually works.
 
-```
-FIRMS NRT/SP ──► permanent-source mask ──► events (space-time clustering)
-                                                │
-Open-Meteo wind ──► threat per subscriber zone ─┤ distance, bearing, wind toward/across/away
-                                                ▼
-                                   alert decision ──► Telegram
-                    (min points, max data age, 3 msgs/24h, no repeats, hysteresis)
-```
+## How it works
 
-| Part | What it does | Code |
-|---|---|---|
-| Ingest | FIRMS area API, idempotent load (`INSERT … ON CONFLICT DO NOTHING`), map key never logged | `sources/firms.py`, `ingest.py` |
-| Mask | 2 km grid cells (EPSG:6933, plus 1 neighbouring cell) with ≥ 5 detections in ≥ 3 different months during the 3 years before the season | `core/mask.py` |
-| Events | space-time connected components, deterministic ids, late points join existing events | `core/events.py` |
-| Threat | haversine distance, bearing, wind class from Open-Meteo `wind_direction_10m` | `core/threat.py` |
-| Decision | alert / update / suppress with a logged reason | `core/decision.py` |
-| Freshness | API reachability and "no new rows" gap tracked separately | `core/freshness.py` |
-| Evaluation | Wilson intervals, stratified weighting, bootstrap | `eval/` |
+Every few minutes the service pulls fresh detections from the FIRMS API and keeps the ones inside the country border. Points that fall into the mask are dropped. The rest are grouped into fires: two detections belong to the same fire if they are within 2 km and 12 hours of each other, and a fire stays open until it has been quiet for 48 hours.
 
-## Results
+For each subscriber the bot looks at the distance to the nearest point of the fire, which side it is on, and whether the wind (from Open-Meteo) is blowing from the fire toward them. A few plain rules then decide between a message, an update or silence. The fire needs at least 2 points, the data has to be less than 12 hours old, and nobody gets more than 3 messages a day. For the same fire you only hear again if it doubles in size or the wind turns toward you.
 
-### Filter on labeled points (TEST: seasons 2024 + 2025, n = 200)
+The mask is a grid of 2 km cells in an equal-area projection. A cell is masked if, during the three years before the season, it had at least 5 detections spread across at least 3 different months. A flare burns all year. A steppe fire usually burns once. A field gets burned every year, but in the same month or two. Neighbouring cells are masked too, since VIIRS pixels can land a few hundred metres off.
 
-Each point was labeled from Sentinel-2 L2A images before and after the overpass (true color, SWIR composite, dNBR), ESA WorldCover land cover and nearby OSM industrial objects. FIRMS fields (`confidence`, `type`, FRP) and detection history were hidden during labeling. Classes: vegetation fire, agricultural burn, permanent source, unclear.
+Where things live:
 
-| Filter | Permanent sources removed | Real fires removed | Precision of kept points |
+- `src/kzfires/sources/firms.py`: FIRMS client and loading into PostGIS. Re-running the same window inserts nothing new, and the API key never ends up in logs or error messages.
+- `src/kzfires/core/`: the mask, fire grouping, distance and wind, the send/skip decision, source health.
+- `src/kzfires/eval/`: sampling points for labeling, metrics with Wilson intervals and bootstrap.
+- `src/kzfires/retro.py`: replaying a whole season pass by pass.
+- `src/kzfires/bot/`: the Telegram bot.
+
+## Does the mask work?
+
+To check it I needed ground truth that does not come from FIRMS itself. Each sampled hotspot was labeled from Sentinel-2 images taken before and after the overpass (natural colour, a SWIR composite that shows heat and burn scars, and the dNBR burn index), plus land cover from ESA WorldCover and any industrial sites nearby in OpenStreetMap. The FIRMS fields the mask and baselines rely on were hidden during labeling. There are four classes: wildfire, crop or stubble burning, permanent source, and can't tell.
+
+The order mattered. The mask was tuned on the 2023 season (100 points), and the rule for picking the winning settings was written down before the search. The chosen config was frozen with a hash. Then 200 points from 2024 and 2025 were labeled and tagged in git (`labels-v1`) before being scored against the mask, and the scoring was run once.
+
+Results on 2024 and 2025 (200 points, 95% Wilson intervals in brackets):
+
+| Filter | Permanent sources removed | Fires lost | Fires among kept points |
 |---|---|---|---|
-| none | 0/60 | 0/107 | 107/167 = 64 % [57–71] |
-| FIRMS `confidence = low` | 3/60 = 5 % [2–14] | 6/107 = 6 % [3–12] | 101/158 = 64 % [56–71] |
-| FIRMS `type = 2` (static source, SP only) | 25/60 = 42 % [30–54] | 0/107 = 0 % [0–3] | 107/142 = 75 % [68–82] |
-| **this mask** | **44/60 = 73 % [61–83]** | **7/107 = 7 % [3–13]** | **100/116 = 86 % [79–91]** |
+| no filter | 0 of 60 | 0 of 107 | 107 of 167, 64% [57–71] |
+| FIRMS `confidence = low` | 3 of 60 | 6 of 107 | 101 of 158, 64% [56–71] |
+| FIRMS `type = 2` | 25 of 60, 42% [30–54] | 0 of 107 | 107 of 142, 75% [68–82] |
+| this mask | 44 of 60, 73% [61–83] | 7 of 107, 7% [3–13] | 100 of 116, 86% [79–91] |
 
-Precision weighted by stratum size in the full season: 90 % [82–97] for the mask vs 63 % [49–77] unfiltered.
+FIRMS marks static sources with `type = 2`, but only in the archive. The live feed has no such field, so it can't be used for alerts. It is in the table as a reference point.
 
-How it was kept honest:
-- mask parameters were picked on the 2023 season (100 labeled points) by a rule written down before the grid search, then frozen with a hash;
-- 2024 and 2025 labels were committed and tagged (`labels-v1`) before the mask was run on them;
-- TEST was evaluated once.
+On 2023, where it was tuned, the mask looked better: 29 of 32 sources removed and 2 of 54 fires lost. Some drop was expected after picking one setting out of 54 on 86 points. I was aiming to lose no more than 5% of fires and got 7%.
 
-On the 2023 tuning season the same mask looked better (29/32 sources, 2/54 fires). The drop on TEST is the expected cost of choosing 1 configuration out of 54 on 86 points. The 5 % target for removed fires was missed (7 %, interval 3–13 %). Of the 7 fires the mask removed, 4 were reed marshes in river deltas and 2 were rice paddies: places that burn every year and in several months, so by detection history alone they look like a permanent source.
+The lost fires were not where I expected. I assumed they would be fires next to factories. Instead, 4 of the 7 came from a single reed marsh at the edge of the Volga delta in Atyrau region, which burned in April 2024 and again in October 2025. Two more were rice paddies on the lower Syr Darya. Places like these burn every year and in different months, so by detection history alone they look just like a flare. Excluding wetlands from the mask is the obvious fix, but judging it fairly would need a new test season, so it is not in these numbers.
 
-### Load on subscribers (replay of 2024 and 2025)
+Two more details. The sample is stratified on purpose (more points from the west and from forests than chance would give), so I also weighted precision by how common each stratum is in the full season: 90% [82–97] with the mask against 63% [49–77] without. And 33 of the 200 points were "can't tell", usually because of clouds or snow on the after image. They are left out above. If all of them were errors, precision with the mask would be 71%; if all were fires, 89%.
 
-300 virtual subscribers placed at random OSM settlements, 15 km radius.
+## How many messages would people get
 
-| Season | Messages | Subscriber-days with an alert | p95 per day (days with alerts) | Max per day | Messages per subscriber per season (median / p95) |
-|---|---|---|---|---|---|
-| 2024 | 871 | 0.7 % | 2 | 3 | 1 / 12 |
-| 2025 | 2 233 | 1.6 % | 3 | 3 | 4 / 27 |
+I replayed both seasons for 300 random settlements from OpenStreetMap, each with a 15 km radius.
 
-2025 was a heavy fire year; the 3-per-day cap was hit 323 times.
+| Season | Messages | Settlement-days with a message | Worst day | Per settlement over the season (median / top 5%) |
+|---|---|---|---|---|
+| 2024 | 871 | 0.7% | 3 | 1 / 12 |
+| 2025 | 2 233 | 1.6% | 3 | 4 / 27 |
 
-### Case study: Abai region, 8 June 2023
+2025 was a bad fire year, and the limit of 3 messages a day kicked in 323 times.
 
-Replay on archived data, settlements within 30 km of the first detections:
-- first alerts at 06:08 UTC on 8 June to 2 villages ~14 km away, from an event of 2 points, about 14 hours before the main burn (20:00–21:00 UTC);
-- 2 more villages at 08:39, 3 at 20:01 and 6 at 20:52 UTC, when the event grew to ~2 000 detections;
-- 13 of 23 settlements received an alert; with a 3-hour data delay the same alerts arrive 3 hours later.
+## Abai, 8 June 2023
 
-This is a replay on Standard Processing data, not on what was actually available in real time in 2023.
+I replayed the archive around that fire, with every settlement within 30 km of the first detections as a subscriber. The first two messages would have gone out at 06:08 UTC to two villages about 14 km away, when the fire was still just 2 hotspots. The main burn came around 20:00–21:00 UTC, and by 20:52 13 of the 23 settlements had a message.
 
-### A live finding
+This replay uses the cleaned-up archive, not the feed that was actually available that day. With a 3-hour data delay the same messages arrive 3 hours later.
 
-On 17 November 2026 the SNPP near-real-time stream had no data after 2 November, while the API itself answered normally. "Last successful request" alone would report the source as healthy; tracking the gap since the last new row flags it as degraded.
+## Something the live feed showed
 
-## Run
+In November 2026 the near-real-time feed from the SNPP satellite stopped after 2 November and was still empty in December, while the API kept answering normally with zero rows. A check like "did the last request succeed" would say all is well. The service tracks two things separately, when the API last answered and when new rows last arrived, and marks a source as degraded after 24 hours with nothing new.
 
-Requires Python 3.12 and Docker.
+## The bot
+
+Commands: `/start` (send your location, pick 5, 15 or 30 km, agree to storing it), `/status`, `/stop` and `/demo`. `/demo` replays the Abai fire as example messages.
+
+Live polling (`make live`) already stores fresh detections and tracks source health. Connecting it to sending real alerts is the next step.
+
+Every message says how old the data is, that it is unofficial and to call 112 in danger, and that the data comes from NASA FIRMS. The template won't build a message without those lines, and there's a test for it. Messages don't give probabilities and don't predict when a fire will reach you. Your location is rounded to about 1 km, is never written to logs, and is deleted with `/stop`.
+
+## Running it
+
+You need Python 3.12 and Docker. Copy `.env.example` to `.env` and add a FIRMS map key and a Telegram bot token. The database runs in Docker on port 5433.
 
 ```
-make setup          # venv and dependencies
-make db-up          # PostGIS + migrations
-make border         # Kazakhstan border into the DB
-make test           # tests run on fixtures, no network
-make lint
-
-make ingest         # one FIRMS NRT poll (needs FIRMS_MAP_KEY in .env)
-make live           # poll every 3 minutes
-make bot            # Telegram bot (needs TELEGRAM_BOT_TOKEN); /start, /status, /demo, /stop
-make report         # filter metrics on the 2023 season
-make retro          # 2024/2025 replay and the Abai case
+make setup     # virtualenv and dependencies
+make db-up     # PostGIS and migrations
+make border    # load the Kazakhstan border
+make test      # runs on fixtures, no network
+make ingest    # one FIRMS poll
+make live      # poll every 3 minutes
+make bot       # start the bot
+make report    # mask metrics on 2023
+make retro     # 2024/2025 replay and the Abai case
 ```
 
-Annual FIRMS country files go to `data/archive/` (`viirs-snpp_{year}_Kazakhstan.csv`, `viirs-jpss1_{year}_Kazakhstan.csv`).
-
-## Bot messages
-
-Every alert states the satellite time and data age, says it is unofficial and points to 112, and names the data source; the template cannot render without them (tested). No probabilities, no "reaches you in N hours", no instructions. Subscriber location is rounded to 0.01°, never written to logs, and deleted by `/stop`.
+Yearly FIRMS files for Kazakhstan go into `data/archive/` as `viirs-snpp_{year}_Kazakhstan.csv` and `viirs-jpss1_{year}_Kazakhstan.csv`.
 
 ## Limitations
 
-- Demand was not validated: no interviews with residents or emergency services.
-- 300 labeled points, one labeling pass, no independent second labeler. Satellite images alone cannot always separate a controlled field burn from a field fire; both count as fires in the main metric.
-- The mask cannot tell a factory from a reed marsh that burns every spring; see the 7 removed fires above.
-- Unclear points (no cloud-free image, snow) are excluded from precision. With them counted as errors precision is 71 %, as fires 89 %.
-- Replays use Standard Processing data; the live system uses NRT data, which arrives later and can differ.
-- Wind is taken from Open-Meteo at 0.25° cells, not local measurements.
-- The bot runs on a laptop; there is no hosted deployment and no uptime record.
+- I haven't talked to anyone who would use this: residents, rangers or emergency services.
+- 300 labeled points, labeled once, with no second person to compare against. From satellite images you often can't tell a planned stubble burn from one that got out of hand, so both count as fires.
+- The mask can't tell a factory from a marsh that burns every year.
+- The replays use the archive. The live system uses near-real-time data, which arrives later and sometimes differs.
+- Wind comes from a 0.25° weather grid, not a station next to you.
+- It runs on a laptop. No hosting, no uptime history.
 
-## Data and licenses
+## Data
 
-- NASA FIRMS VIIRS 375 m (SNPP, NOAA-20). Attribution: NASA FIRMS.
-- Copernicus Sentinel-2 L2A via Element 84 Earth Search. Contains modified Copernicus Sentinel data.
-- ESA WorldCover 2021, CC BY 4.0.
-- Open-Meteo, CC BY 4.0.
-- OpenStreetMap contributors, ODbL.
-- Natural Earth 10 m boundaries, public domain.
+- NASA FIRMS, VIIRS 375 m (SNPP, NOAA-20)
+- Copernicus Sentinel-2 L2A via Element 84 Earth Search (contains modified Copernicus Sentinel data)
+- ESA WorldCover 2021, CC BY 4.0
+- Open-Meteo, CC BY 4.0
+- © OpenStreetMap contributors, ODbL
+- Natural Earth, public domain
