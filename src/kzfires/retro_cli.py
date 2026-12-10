@@ -119,6 +119,16 @@ def abai() -> pd.DataFrame:
     return df
 
 
+def _land_cover(lat: float, lon: float) -> int | None:
+    from kzfires.sources import worldcover as wc
+
+    try:
+        return wc.majority(wc.footprint_counts(lat, lon))
+    except Exception:  # noqa: BLE001
+        # без сети тип земли просто не показываем
+        return None
+
+
 def abai_demo_messages(max_messages: int = 3) -> list[str]:
     """Тексты тревог для ближайшего к пожару посёлка в сценарии задержки 3 ч.
 
@@ -151,7 +161,7 @@ def abai_demo_messages(max_messages: int = 3) -> list[str]:
             bearing_deg=bearing_deg(sub.zone.lat, sub.zone.lon, r.event_lat, r.event_lon),
             acq_at=r.acq_at,
             data_age_min=r.data_age_min,
-            land_cover=None,
+            land_cover=_land_cover(r.event_lat, r.event_lon),
             wind_from_deg=w.from_deg,
             wind_speed_ms=w.speed_ms,
             wind_class=r.wind_class,
