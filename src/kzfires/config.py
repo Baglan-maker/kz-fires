@@ -27,7 +27,7 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
     load_dotenv(env_file, override=False)
     return Settings(
         database_url=os.environ.get(
-            "DATABASE_URL", "postgresql://kzfires:kzfires@localhost:5432/kzfires"
+            "DATABASE_URL", "postgresql://kzfires:kzfires@localhost:5433/kzfires"
         ),
         firms_map_key=os.environ.get("FIRMS_MAP_KEY", "").strip(),
         telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),

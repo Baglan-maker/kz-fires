@@ -7,7 +7,8 @@ services:
       POSTGRES_USER: kzfires
       POSTGRES_PASSWORD: kzfires
     ports:
-      - "5432:5432"
+      # на хосте 5433: порт 5432 часто занят локальным PostgreSQL
+      - "${KZ_DB_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
